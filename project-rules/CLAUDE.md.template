@@ -1,0 +1,211 @@
+# Databricks Asset Bundle — Project Rules
+
+## Bundle Overview
+
+- **Bundle name:** `<fill in from databricks.yml>`
+- **Targets:** `dev` (default), `staging`, `prod`
+- **Resources:** `./resources/`
+
+---
+
+## DAB YAML Authoring Rules
+
+### Variable usage
+
+- Every value that differs between targets **must** use `${var.varname}` — never hard-code workspace hosts, catalog names, schema names, cluster IDs, or policy IDs directly in resource definitions.
+- Define all variables in the top-level `variables:` block of `databricks.yml` with a `description:` and a safe `default:` (typically the dev value).
+- Every non-dev target must have an override in its `variables:` block for any value that differs from the default.
+
+```yaml
+# Good
+variables:
+  catalog:
+    description: Unity Catalog name
+    default: dev_catalog
+
+targets:
+  prod:
+    variables:
+      catalog: prod_catalog
+
+# Bad — never do this
+resources:
+  jobs:
+    my_job:
+      tasks:
+        - task_key: run
+          notebook_task:
+            base_parameters:
+              catalog: prod_catalog  # hard-coded!
+```
+
+### Useful built-in variable references
+
+```yaml
+${workspace.current_user.userName}   # current user's email
+${workspace.file_path}               # /Users/<user>/... paths
+${bundle.target}                     # "dev", "staging", "prod"
+${bundle.name}                       # bundle name from databricks.yml
+${bundle.git.branch}                 # current git branch
+```
+
+### Resource file layout
+
+- Keep resources in `./resources/` as separate `.yml` files — one file per resource type (e.g., `resources/jobs.yml`, `resources/pipelines.yml`).
+- Always add new resource files to the `include:` list in `databricks.yml`.
+- Use YAML anchors (`&anchor` / `<<: *anchor`) for shared cluster configs.
+
+### Naming conventions
+
+| Item | Convention | Example |
+|---|---|---|
+| Resource key | `snake_case` | `my_etl_job` |
+| Job `name:` | Human-readable with spaces | `"My ETL Job"` |
+| Task `task_key:` | `snake_case` describing the action | `run_preprocessing` |
+| Variable name | `snake_case` | `catalog_name` |
+
+Note: `mode: development` on the dev target automatically prefixes all job/pipeline names with `[dev]` — no need to do it manually.
+
+### Permissions
+
+```yaml
+# Dev target — developers can manage
+permissions:
+  - level: CAN_MANAGE
+    user_name: ${workspace.current_user.userName}
+
+# Staging target — team group manages, individuals can run
+permissions:
+  - level: CAN_MANAGE
+    group_name: data-engineering
+  - level: CAN_MANAGE_RUN
+    user_name: ${workspace.current_user.userName}
+
+# Prod target — group can run only, NO individual CAN_MANAGE
+permissions:
+  - level: CAN_MANAGE_RUN
+    group_name: data-engineering
+```
+
+Valid permission levels: `CAN_VIEW`, `CAN_RUN`, `CAN_MANAGE_RUN`, `CAN_MANAGE`, `IS_OWNER`.
+
+---
+
+## Safety Rules
+
+- **NEVER** run `databricks bundle deploy --target prod` without prior explicit user confirmation.
+- **ALWAYS** run `databricks bundle validate` before suggesting a deploy.
+- **NEVER** run `databricks bundle destroy` without an explicit user instruction that names "destroy" specifically.
+- **NEVER** use `--auto-approve` or `--force-lock` flags without explicit user instruction.
+- When in doubt about which target is safe to deploy to, ask the user.
+
+---
+
+## Schema Gotchas (Common Mistakes)
+
+### Field name typos
+```yaml
+# Wrong               # Correct
+notbook_path          notebook_path
+task-key              task_key          # must be underscore, not hyphen
+job-cluster-key       job_cluster_key
+depends-on            depends_on
+base-parameters       base_parameters
+spark-version         spark_version
+node-type-id          node_type_id
+```
+
+### `depends_on` takes objects, not strings
+```yaml
+# Wrong
+depends_on:
+  - run_preprocessing
+
+# Correct
+depends_on:
+  - task_key: run_preprocessing
+```
+
+### `job_cluster_key` must match a key defined in `job_clusters:`
+```yaml
+job_clusters:
+  - job_cluster_key: shared_cluster    # defined here
+    new_cluster: ...
+
+tasks:
+  - task_key: my_task
+    job_cluster_key: shared_cluster    # must match exactly
+```
+
+### DLT serverless — no `clusters:` block
+```yaml
+# Serverless DLT — correct (no clusters key)
+pipelines:
+  my_pipeline:
+    name: My Pipeline
+    serverless: true
+    continuous: false
+
+# Wrong — adding clusters: to a serverless pipeline causes a schema error
+```
+
+### `base_parameters` is a flat string→string map
+```yaml
+# Correct
+base_parameters:
+  catalog: ${var.catalog}
+  env: ${bundle.target}
+
+# Wrong — base_parameters does not support nested objects
+base_parameters:
+  config:
+    catalog: ${var.catalog}   # invalid
+```
+
+### Inter-task data passing — use task values, not base_parameters
+```yaml
+# Pass output from task A to task B
+tasks:
+  - task_key: task_a
+    notebook_task:
+      notebook_path: ./notebooks/task_a.py
+      # In the notebook: dbutils.jobs.taskValues.set(key="result", value=...)
+
+  - task_key: task_b
+    depends_on:
+      - task_key: task_a
+    notebook_task:
+      notebook_path: ./notebooks/task_b.py
+      base_parameters:
+        upstream_result: "{{tasks.task_a.values.result}}"
+```
+
+### Model serving — full Unity Catalog path required
+```yaml
+# Correct
+served_models:
+  - model_name: my_catalog.my_schema.my_model   # full UC path
+
+# Wrong
+served_models:
+  - model_name: my_model   # bare name not valid for UC-registered models
+```
+
+### Cluster policy lookup
+```yaml
+# Reference a cluster policy by name using a lookup
+new_cluster:
+  policy_id:
+    lookup:
+      cluster_policy: "My Team Policy"
+```
+
+---
+
+## Available Skills
+
+| Skill | Trigger phrase | What it does |
+|---|---|---|
+| `dab-doctor` | "validate my bundle" / "fix my databricks.yml" | Validates all targets, explains errors, offers auto-fix |
+| `dab-deploy` | "deploy my bundle" / "deploy to prod" | Safe deploy with validation gate and prod confirmation |
+| `dab-scaffold` | "add a job to my bundle" / "scaffold a pipeline" | Guided resource scaffolding with YAML generation |
